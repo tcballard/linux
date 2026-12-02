@@ -780,6 +780,16 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
 			cdc_union = NULL;
 			info->data = intf;
 		}
+	} else if (desc->bInterfaceClass == USB_CLASS_VENDOR_SPEC &&
+		   desc->bNumEndpoints == 1) {
+		struct usb_interface *next;
+
+		next = usb_ifnum_to_if(dev->udev, desc->bInterfaceNumber + 1);
+		if (next &&
+		    next->cur_altsetting->desc.bInterfaceClass == USB_CLASS_VENDOR_SPEC &&
+		    next->cur_altsetting->desc.bInterfaceSubClass == 0x01 &&
+		    next->cur_altsetting->desc.bNumEndpoints == 2)
+			info->data = next;
 	}
 
 	/* errors aren't fatal - we can live with the dynamic address */
