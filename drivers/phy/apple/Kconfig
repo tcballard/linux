@@ -25,3 +25,15 @@ config PHY_APPLE_AUSB
 	  This driver supports USB2.
 
 	  If M is selected the module will be called 'phy-apple-ausb'.
+
+config PHY_APPLE_HSIC
+	tristate "Apple S5L8960X/T7000 HSIC PHY"
+	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
+	select GENERIC_PHY
+	select APPLE_USBCOMPLEX
+	help
+	  Enable this to add support for the Apple HSIC PHY found inside the
+	  USB complex of S5L8960X and T7000 SoCs (used for internal HSIC
+	  peripherals such as the cellular baseband).
+
+	  If M is selected the module will be called 'phy-apple-hsic'.

@@ -5,3 +5,6 @@ phy-apple-atc-y			:= atc.o
 
 obj-$(CONFIG_PHY_APPLE_AUSB)		+= phy-apple-ausb.o
 phy-apple-ausb-y			:= ausb.o
+
+obj-$(CONFIG_PHY_APPLE_HSIC)		+= phy-apple-hsic.o
+phy-apple-hsic-y			:= hsic.o
