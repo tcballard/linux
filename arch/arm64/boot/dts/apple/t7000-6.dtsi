@@ -94,8 +94,12 @@
 			compatible = "apple,d2186-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			/* Only Bluetooth (8) and Wi-Fi (10) REG_ON are used; the others stay as iBoot left them. */
-			gpio-reserved-ranges = <0 8>, <9 1>, <11 10>;
+			/*
+			 * Unreserved: baseband PMU_EXTON (1), BB_ON (2),
+			 * Bluetooth REG_ON (8), Wi-Fi REG_ON (10), BB_LDO (14).
+			 * All others stay as iBoot left them.
+			 */
+			gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <11 3>, <15 6>;
 		};
 
 		rtc@5c0 {
@@ -143,4 +147,34 @@
 &ps_mipi_dsi {
 	apple,always-on;
 	apple,manual-pm;
+};
+
+/*
+ * Internal Qualcomm MDM9625M (Mav10) cellular baseband on HSIC (EHCI2 port 1).
+ * Wiring from ADT /arm-io/usb-complex/usb-ehci2/hsic-baseband and /baseband.
+ */
+&hsic1_phy {
+	apple,hsic-cfg = <0x1f7>;
+	status = "okay";
+};
+
+&ehci2 {
+	status = "okay";
+};
+
+/ {
+	baseband: baseband {
+		compatible = "apple,n61-baseband", "apple,n41-baseband";
+		bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+		bb-rst-gpios = <&pinctrl 114 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+		radio-on-gpios = <&pinctrl 128 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+		reset-det-gpios = <&pinctrl 126 GPIO_ACTIVE_LOW>;
+		hsic-ready-gpios = <&pinctrl 117 GPIO_ACTIVE_HIGH>;
+		host-ready-gpios = <&pinctrl 67 GPIO_ACTIVE_HIGH>;
+		device-ready-gpios = <&pinctrl 56 GPIO_ACTIVE_HIGH>;
+		coredump-gpios = <&pinctrl 98 GPIO_ACTIVE_HIGH>;
+		backpowering-gpios = <&pinctrl 101 GPIO_ACTIVE_HIGH>;
+		apple,power-cycle-ms = <250>;
+		apple,radio-on-ms = <500>;
+	};
 };
