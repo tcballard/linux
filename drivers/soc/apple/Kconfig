@@ -134,6 +134,16 @@ config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
 
+config APPLE_BASEBAND
+	tristate "Apple HSIC cellular baseband platform control"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on OF && GPIOLIB
+	help
+	  Power-on, reset, and HSIC handshake control for the internal Qualcomm
+	  cellular baseband on Apple A-series iPhones (such as the iPhone 6).
+
+	  If M is selected the module will be called 'apple-baseband'.
+
 endmenu
 
 endif
