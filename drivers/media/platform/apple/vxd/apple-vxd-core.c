@@ -300,6 +300,12 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
  * (2 for versions 9 and 10), the 0x7474 pair after each slice structure
  * (versions 7 and 9) and the 0x701c line split base (0x1800 from 10 on).
  */
+static const struct apple_vxd_variant t7000_vxd_variant = {
+	.vxd_version	= 5,
+	.num_gart_pts	= 512,
+	.hevc_supported	= false,
+};
+
 static const struct apple_vxd_variant s8000_vxd_variant = {
 	.vxd_version	= 7,
 	.num_gart_pts	= 512,		/* "setting 2GB mapping" [E] */
@@ -326,6 +332,7 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 };
 
 static const struct of_device_id apple_vxd_of_match[] = {
+	{ .compatible = "apple,t7000-vxd", .data = &t7000_vxd_variant },
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
 	{ }
