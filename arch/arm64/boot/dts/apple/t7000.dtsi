@@ -42,6 +42,22 @@
 		clock-output-names = "spi2";
 	};
 
+	spi3_clk: clock-spi3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		/* ADT clock ID 0x12f: clock-frequencies[47]. */
+		clock-frequency = <60000000>;
+		clock-output-names = "spi3";
+	};
+
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		/* ADT clock ID 0x10b: 2.4 GHz / 7 = 342857142 Hz. */
+		clock-frequency = <342857142>;
+		clock-output-names = "nco_ref";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -242,6 +258,16 @@
 			#performance-domain-cells = <0>;
 		};
 
+		/* Imagination MSVDX ("VXD") H.264 decoder, ADT vxd@7F00000. */
+		vxd: video-codec@207f00000 {
+			compatible = "apple,t7000-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 120 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
+			status = "disabled";
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,t7000-ans", "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
@@ -316,6 +342,18 @@
 			status = "disabled";
 		};
 
+		serial8: serial@20a0e0000 {
+			compatible = "apple,t7000-uart", "apple,t8010-uart", "apple,s5l-uart";
+			reg = <0x2 0x0a0e0000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 166 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart8>;
+			status = "disabled";
+		};
+
 		i2c0: i2c@20a110000 {
 			compatible = "apple,t7000-i2c", "apple,i2c";
 			reg = <0x2 0x0a110000 0x0 0x1000>;
@@ -372,6 +410,11 @@
 			status = "disabled";
 		};
 
+		i2s_switch: syscon@20a003000 {
+			compatible = "apple,s8000-i2s-switch", "syscon";
+			reg = <0x2 0x0a003000 0x0 0x1000>;
+		};
+
 		spi1: spi@20a084000 {
 			compatible = "apple,t7000-spi", "apple,spi";
 			reg = <0x2 0x0a084000 0x0 0x4000>;
@@ -393,6 +436,52 @@
 			power-domains = <&ps_spi2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi3: spi@20a08c000 {
+			compatible = "apple,t7000-spi", "apple,spi";
+			reg = <0x2 0x0a08c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 155 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi3_clk>;
+			power-domains = <&ps_spi3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		mca2: mca@20a0a8000 {
+			compatible = "apple,s8000-mca-tdm";
+			reg = <0x2 0x0a0a8000 0x0 0x4000>,
+			      <0x2 0x0a002008 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 171 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca2>;
+			clocks = <&nco 2>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x2c>;
+			dma-names = "tx";
+			#clock-cells = <0>;
+			clock-output-names = "mca2-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		sio: dma-controller@20ae00000 {
+			compatible = "apple,s5l8960x-sio";
+			reg = <0x2 0x0ae00000 0x0 0x2000>;
+			reg-names = "a7iop";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 149 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 148 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 151 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 150 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_sio>;
+			firmware-name = "apple/t7000-smartio.bin";
+			dma-channels = <64>;
+			#dma-cells = <1>;
 			status = "disabled";
 		};
 
@@ -476,6 +565,15 @@
 			reg = <0x2 0xe000000 0 0x24000>;
 		};
 
+		/* Five NCO channels 0x1000 apart; MCA0-4 use 0..4 */
+		nco: clock-controller@20e011000 {
+			compatible = "apple,t7001-nco";
+			reg = <0x2 0x0e011000 0x0 0x5000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+			status = "disabled";
+		};
+
 		wdt: watchdog@20e027000 {
 			compatible = "apple,t7000-wdt", "apple,wdt";
 			reg = <0x2 0x0e027000 0x0 0x1000>;
@@ -549,6 +647,11 @@
 
 			uart5_pins: uart5-pins {
 				pinmux = <APPLE_PINMUX(57, 1)>;
+			};
+
+			uart8_pins: uart8-pins {
+				pinmux = <APPLE_PINMUX(58, 1)>,
+					 <APPLE_PINMUX(59, 1)>;
 			};
 		};
 

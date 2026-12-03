@@ -5,6 +5,7 @@
  */
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/input/ti-drv260x.h>
 #include "t7000.dtsi"
 #include "t7000-common.dtsi"
 #include "t7000-handheld.dtsi"
@@ -84,6 +85,12 @@
 &i2c0 {
 	status = "okay";
 
+	/* Lightning port controller (ADT i2c0/tristar) */
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
+	};
+
 	pmic@74 {
 		compatible = "apple,adi-pmic", "apple,i2c-pmic";
 		reg = <0x74>;
@@ -96,10 +103,31 @@
 			#gpio-cells = <2>;
 			/*
 			 * Unreserved: baseband PMU_EXTON (1), BB_ON (2),
-			 * Bluetooth REG_ON (8), Wi-Fi REG_ON (10), BB_LDO (14).
+			 * Oscar M8 reset (5), Bluetooth REG_ON (8),
+			 * Wi-Fi REG_ON (10), BB_LDO (14).
 			 * All others stay as iBoot left them.
 			 */
-			gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <11 3>, <15 6>;
+			gpio-reserved-ranges = <0 1>, <3 2>, <6 2>, <9 1>, <11 3>, <15 6>;
+		};
+
+		oscar_core: regulator-oscar-core {
+			compatible = "apple,d2186-oscar-core-regulator";
+			regulator-name = "oscar-core";
+		};
+
+		oscar_io: regulator-oscar-io {
+			compatible = "apple,d2186-oscar-io-regulator";
+			regulator-name = "oscar-io";
+		};
+
+		oscar_sensors: regulator-oscar-sensors {
+			compatible = "apple,d2186-oscar-sensors-regulator";
+			regulator-name = "oscar-sensors";
+		};
+
+		mesa_pwr: regulator-mesa-pwr {
+			compatible = "apple,d2186-mesa-pwr-regulator";
+			regulator-name = "mesa-pwr";
 		};
 
 		rtc@5c0 {
@@ -178,6 +206,109 @@
 	sensor1-extclk-gpios = <&pinctrl 197 GPIO_ACTIVE_HIGH>;
 	torch-gpios = <&pinctrl 8 GPIO_ACTIVE_HIGH>;
 	apple,sensor-type = <0x2a>;
+	status = "okay";
+};
+
+/* Ambient light sensor (ADT i2c2/als: als,ct819 @0x29, GPIO 34 level-low) */
+&i2c2 {
+	status = "okay";
+
+	light-sensor@29 {
+		compatible = "apple,ct819", "amstaos,tsl2581";
+		reg = <0x29>;
+		interrupts-extended = <&pinctrl 34 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+
+/* M8 motion coprocessor on UART8 (accelerometer, gyroscope, compass) */
+&serial8 {
+	pinctrl-0 = <&uart8_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	motion-coprocessor {
+		compatible = "apple,s5l8960x-oscar";
+		firmware-name = "apple/n61-oscar.bin";
+		core-supply = <&oscar_core>;
+		io-supply = <&oscar_io>;
+		sensors-supply = <&oscar_sensors>;
+		reset-gpios = <&pmu_gpio 5 GPIO_ACTIVE_LOW>;
+		mount-matrix = "1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "1";
+	};
+};
+
+/* Haptics (TI DRV2604 LRA) and loudspeaker amp (Cirrus CS35L19) on I2C1 */
+&i2c1 {
+	haptics@5a {
+		compatible = "ti,drv2604";
+		reg = <0x5a>;
+		enable-gpios = <&pinctrl 76 GPIO_ACTIVE_HIGH>;
+		mode = <DRV260X_LRA_MODE>;
+		library-sel = <DRV260X_LIB_LRA>;
+		vib-rated-mv = <1800>;
+		vib-overdrive-mv = <2000>;
+	};
+
+	speaker_amp: amplifier@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&pinctrl 49 GPIO_ACTIVE_LOW>;
+		clocks = <&mca2>;
+		clock-names = "mclk";
+		/* ADT i2c1/audio-speaker speaker-config */
+		apple,speaker-config = /bits/ 8 <0xaa 0x2b 0x02 0x70 0x6a 0x80 0x30
+						 0x1e 0x02 0x04 0x14 0x89 0x8d 0x10
+						 0x73 0x03 0x09 0xd0 0x04 0x40>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+/* Loudspeaker audio path: NCO2 + SIO DMA + MCA2 TDM -> CS35L19 */
+&nco {
+	status = "okay";
+};
+
+&sio {
+	status = "okay";
+};
+
+&mca2 {
+	apple,i2s-switch = <&i2s_switch 2 2>;
+	status = "okay";
+};
+
+/ {
+	sound-speaker {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPhone Speaker";
+		simple-audio-card,format = "dsp_a";
+		simple-audio-card,bitclock-master = <&speaker_cpu>;
+		simple-audio-card,frame-master = <&speaker_cpu>;
+		simple-audio-card,widgets = "Speaker", "Speaker";
+		simple-audio-card,routing = "Speaker", "SPK";
+
+		speaker_cpu: simple-audio-card,cpu {
+			sound-dai = <&mca2>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&speaker_amp>;
+			dai-tdm-slot-num = <8>;
+			dai-tdm-slot-width = <16>;
+			dai-tdm-slot-rx-mask = <0 1 0 0 0 0 0 0>;
+		};
+	};
+};
+
+/* Hardware H.264 video decoder (PowerVR MSVDX) */
+&vxd {
+	status = "okay";
+};
+
+/* Touch ID SPI3 bus (ADT spi3/mesa; sensor node ready for apple-mesa) */
+&spi3 {
 	status = "okay";
 };
 
