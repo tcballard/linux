@@ -136,6 +136,59 @@ static const struct regulator_desc apple_d2186_touch_core = {
 	.disable_val = 0,
 };
 
+/*
+ * D2186 supplies of the M8 motion coprocessor (/arm-io/uart8/oscar) and
+ * Touch ID (/arm-io/spi3/mesa) on iPhone 6 (N61):
+ *   oscar_power1  pmuL(0x20f), idx 15 -> reg 0x85 mask 0x04
+ *   oscar_power2  pmuL(0x211), idx 17 -> reg 0x85 mask 0x20
+ *   sensor_power  pmuL(0x203), idx  3 -> reg 0x82 mask 0x10
+ *   mesa_pwr      pmuL(0x30c), idx 12 -> reg 0x83 mask 0x20
+ * Verified from the iOS 12.5.7 N61 D2186 LDO table.
+ */
+static const struct regulator_desc apple_d2186_oscar_core = {
+	.name = "d2186-oscar-core",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x04,
+	.enable_val = 0x04,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2186_oscar_io = {
+	.name = "d2186-oscar-io",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2186_oscar_sensors = {
+	.name = "d2186-oscar-sensors",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x82,
+	.enable_mask = 0x10,
+	.enable_val = 0x10,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2186_mesa_pwr = {
+	.name = "d2186-mesa-pwr",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x83,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
 static const struct regulator_desc apple_adelyn_touch_core = {
 	.name = "adelyn-touch-core",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -344,6 +397,22 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2186-touch-core-regulator",
 		.data = &apple_d2186_touch_core,
+	},
+	{
+		.compatible = "apple,d2186-oscar-core-regulator",
+		.data = &apple_d2186_oscar_core,
+	},
+	{
+		.compatible = "apple,d2186-oscar-io-regulator",
+		.data = &apple_d2186_oscar_io,
+	},
+	{
+		.compatible = "apple,d2186-oscar-sensors-regulator",
+		.data = &apple_d2186_oscar_sensors,
+	},
+	{
+		.compatible = "apple,d2186-mesa-pwr-regulator",
+		.data = &apple_d2186_mesa_pwr,
 	},
 	{
 		.compatible = "apple,adelyn-touch-core-regulator",
