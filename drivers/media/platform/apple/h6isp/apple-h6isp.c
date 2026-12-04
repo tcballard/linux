@@ -120,6 +120,7 @@ struct h6isp_ring_entry {
 struct h6isp_channel {
 	char name[64];
 	u32 type;
+	u32 is_h2t; /* 1 for H2T (desc->type == 0), 0 for T2H */
 	u32 src;
 	u32 size;
 	u32 ring_off;
@@ -226,7 +227,7 @@ static int h6isp_ring_push(struct h6isp_dev *isp, struct h6isp_channel *ch,
 	entry->arg1 = cpu_to_le32(arg1);
 	entry->arg2 = cpu_to_le32(arg2);
 	dma_wmb();
-	entry->arg0 = cpu_to_le32((arg0 & ~3U) | ((ch->type & 1U) ^ 1U));
+	entry->arg0 = cpu_to_le32((arg0 & ~3U) | ((ch->is_h2t & 1U) ^ 1U));
 	dma_wmb();
 
 	r = ch->read_idx;
@@ -263,7 +264,7 @@ static int h6isp_ring_pop(struct h6isp_channel *ch, u32 *arg0, u32 *arg1, u32 *a
 	entry = &ch->ring[r];
 	dma_rmb();
 	raw0 = le32_to_cpu(entry->arg0);
-	if (((raw0 ^ ch->type) & 1U) != 0) {
+	if (((raw0 ^ ch->is_h2t) & 1U) != 0) {
 		spin_unlock_irqrestore(&ch->lock, flags);
 		return -EAGAIN;
 	}
@@ -478,6 +479,15 @@ static int h6isp_power_on_hw(struct h6isp_dev *isp)
 		gpiod_set_value_cansleep(isp->gpio_avdd, 1);
 		msleep(2);
 	}
+	if (isp->gpio_s0_clk)
+		gpiod_set_value_cansleep(isp->gpio_s0_clk, 1);
+	if (isp->gpio_s1_clk)
+		gpiod_set_value_cansleep(isp->gpio_s1_clk, 1);
+	if (isp->gpio_s0_shut)
+		gpiod_set_value_cansleep(isp->gpio_s0_shut, 1);
+	if (isp->gpio_s1_shut)
+		gpiod_set_value_cansleep(isp->gpio_s1_shut, 1);
+	msleep(5);
 
 	ret = pm_runtime_resume_and_get(isp->pd_isp);
 	if (ret) {
@@ -499,6 +509,14 @@ static int h6isp_power_on_hw(struct h6isp_dev *isp)
 	return 0;
 
 err_avdd:
+	if (isp->gpio_s0_shut)
+		gpiod_set_value_cansleep(isp->gpio_s0_shut, 0);
+	if (isp->gpio_s1_shut)
+		gpiod_set_value_cansleep(isp->gpio_s1_shut, 0);
+	if (isp->gpio_s0_clk)
+		gpiod_set_value_cansleep(isp->gpio_s0_clk, 0);
+	if (isp->gpio_s1_clk)
+		gpiod_set_value_cansleep(isp->gpio_s1_clk, 0);
 	if (isp->gpio_avdd)
 		gpiod_set_value_cansleep(isp->gpio_avdd, 0);
 	return ret;
@@ -512,6 +530,14 @@ static void h6isp_power_off_hw(struct h6isp_dev *isp)
 		pm_runtime_put_sync(isp->pd_sens0);
 	pm_runtime_put_sync(isp->pd_isp);
 
+	if (isp->gpio_s0_shut)
+		gpiod_set_value_cansleep(isp->gpio_s0_shut, 0);
+	if (isp->gpio_s1_shut)
+		gpiod_set_value_cansleep(isp->gpio_s1_shut, 0);
+	if (isp->gpio_s0_clk)
+		gpiod_set_value_cansleep(isp->gpio_s0_clk, 0);
+	if (isp->gpio_s1_clk)
+		gpiod_set_value_cansleep(isp->gpio_s1_clk, 0);
 	if (isp->gpio_avdd)
 		gpiod_set_value_cansleep(isp->gpio_avdd, 0);
 }
@@ -556,14 +582,23 @@ static int h6isp_parse_channels(struct h6isp_dev *isp, u32 table_off, u32 count)
 			return -EINVAL;
 		}
 		ch->ring = isp->arena_cpu + ch->ring_off;
+		ch->is_h2t = (ch->type == H6ISP_CHAN_TYPE_H2T) ? 1 : 0;
 
-		if (ch->type == H6ISP_CHAN_TYPE_H2T) {
+		if (ch->is_h2t) {
+			u32 j;
+
 			ch->read_idx = -1;
 			ch->write_idx = 0;
+			for (j = 0; j < ch->size; j++) {
+				ch->ring[j].arg0 = cpu_to_le32(1);
+				ch->ring[j].arg1 = 0;
+				ch->ring[j].arg2 = 0;
+			}
 		} else {
 			ch->read_idx = 0;
 			ch->write_idx = -1;
 		}
+		dma_wmb();
 
 		dev_info(isp->dev, "IPC ch[%u]: %-14s type=%u src=%u entries=%u off=0x%x\n",
 			 i, ch->name, ch->type, ch->src, ch->size, ch->ring_off);
@@ -613,6 +648,31 @@ static void h6isp_query_sensors(struct h6isp_dev *isp)
 			 ch, isp->sensor_detected[ch],
 			 le16_to_cpup((__le16 *)(buf + 0x06)));
 	}
+}
+
+static void h6isp_soft_reset(struct h6isp_dev *isp)
+{
+	static const u32 drain_regs[] = {
+		0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40,
+		0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64,
+	};
+	int i;
+
+	writel(0, isp->mmio + (isp->isp_version == 5 ?
+			       H6ISP_REG_CPU_V5_RESET : H6ISP_REG_CPU_RESET));
+	msleep(50);
+
+	if (isp->isp_version >= 4) {
+		for (i = 0; i < ARRAY_SIZE(drain_regs); i++)
+			writel(0xffff, isp->mmio + drain_regs[i]);
+	}
+
+	writel(0xffffffff, isp->mmio + 0x100a00);
+	writel(0xffffffff, isp->mmio + 0x100a04);
+	writel(0xffffffff, isp->mmio + 0x100a08);
+	for (i = 0; i < 8; i++)
+		readl(isp->mmio + 0x10081c);
+	msleep(50);
 }
 
 static int h6isp_boot(struct h6isp_dev *isp)
@@ -667,6 +727,9 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	fw_buf_size = (isp->isp_version == 5) ? 0x400000U : 0x300000U;
 	dev_info(isp->dev, "H6ISP hardware version %u (fw_buf_size=0x%x)\n",
 		 isp->isp_version, fw_buf_size);
+
+	/* Ensure ISPCPU is cleanly reset before (re-)initializing */
+	h6isp_soft_reset(isp);
 
 	/* Clear GP0..GP7 */
 	for (i = 0; i < 8; i++)
@@ -762,6 +825,19 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	if (ret)
 		goto err_power_off;
 
+	/* Stage 3 handshake: signal host ready on GP3 and wait for ISPCPU ack (0) */
+	writel(H6ISP_WAKE_SIGNAL, isp->mmio + H6ISP_REG_GP3);
+	ret = readl_poll_timeout(isp->mmio + H6ISP_REG_GP3, val,
+				 val == 0, 1000, 2000000);
+	if (ret) {
+		dev_err(isp->dev, "stage 3 boot timeout (GP0=0x%x GP3=0x%x GP7=0x%x IRQ=0x%x)\n",
+			readl(isp->mmio + H6ISP_REG_GP0), val,
+			readl(isp->mmio + H6ISP_REG_GP7),
+			readl(isp->mmio + H6ISP_REG_IRQ_STATUS));
+		goto err_power_off;
+	}
+	dev_info(isp->dev, "ISPCPU Stage 3 ready, enabling interrupts\n");
+
 	/* Enable ISP interrupts */
 	isp->running = true;
 	writel(0xf, isp->mmio + H6ISP_REG_IRQ_ENABLE);
@@ -822,6 +898,7 @@ static void h6isp_stop(struct h6isp_dev *isp)
 			   val == H6ISP_WAKE_SIGNAL, 1000, 500000);
 
 	writel(0, isp->mmio + H6ISP_REG_IRQ_ENABLE);
+	writel(0, isp->mmio + (isp->isp_version == 5 ? H6ISP_REG_CPU_V5_RESET : H6ISP_REG_CPU_RESET));
 	isp->running = false;
 
 	h6isp_power_off_hw(isp);
