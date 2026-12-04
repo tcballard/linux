@@ -71,8 +71,8 @@
 #define H6ISP_BOOT_ACK			0xf7fbdff9U
 #define H6ISP_APERTURE_SIZE		0x10000000U
 
-/* Arena layout (single DART-mapped 48 MiB region so all offsets >= fw_iova) */
-#define H6ISP_ARENA_SIZE		(48 * SZ_1M)
+/* Arena layout (single DART-mapped 96 MiB region so all offsets >= fw_iova) */
+#define H6ISP_ARENA_SIZE		(96 * SZ_1M)
 #define H6ISP_FW_MAX_SIZE		(4 * SZ_1M)
 #define H6ISP_BOOT_ARGS_OFF		0x00400000U
 #define H6ISP_CMD_BUF_OFF		0x00410000U
@@ -97,12 +97,18 @@
 #define CISP_CMD_START			0x0000
 #define CISP_CMD_STOP			0x0001
 #define CISP_CMD_PRINT_ENABLE		0x0004
+#define CISP_CMD_DMAINFO_SHOW		0x000a
 #define CISP_CMD_POWER_DOWN		0x0010
 #define CISP_CMD_CH_START		0x0100
 #define CISP_CMD_CH_STOP		0x0101
-#define CISP_CMD_CH_OUTPUT_CONFIG_SET	0x0104
-#define CISP_CMD_CH_BUFFER_POOL_SET	0x0108
+#define CISP_CMD_CH_CAMERA_CONFIG_SELECT 0x0107
 #define CISP_CMD_CH_INFO_GET		0x010d
+#define CISP_CMD_CH_BUFFER_POOL_GET	0x0116
+#define CISP_CMD_CH_BUFFER_POOL_SET	0x0117
+#define CISP_CMD_CH_AE_START		0x0200
+#define CISP_CMD_CH_AWB_START		0x0300
+#define CISP_CMD_CH_OUTPUT_CONFIG_SET	0x0b01
+#define CISP_CMD_CH_PREVIEW_STREAM_SET	0x0b0d
 #define CISP_CMD_CH_SET_FILE_LOAD	0x0111
 
 /* V4L2 camera channels */
@@ -178,6 +184,7 @@ struct h6isp_alloc_block {
 	struct list_head node;
 	u32 off;
 	u32 size;
+	bool used;
 };
 
 struct h6isp_vbuf {
@@ -200,9 +207,13 @@ struct h6isp_cam {
 	bool streaming;
 	u32 seq;
 
-	/* Arena-backed frame slots for BUF_H2T/BUF_T2H */
+	/* Arena-backed frame & metadata slots for BUF_H2T/BUF_T2H */
 	u32 slot_off[H6ISP_FRAME_SLOTS];
 	u32 slot_size;
+	u32 meta_off[H6ISP_FRAME_SLOTS];
+	u32 meta_size;
+	u32 preview_pool_id;
+	u32 meta_pool_id;
 	u32 pkt_idx;
 };
 
@@ -239,6 +250,7 @@ struct h6isp_dev {
 	void *arena_cpu;
 	dma_addr_t arena_iova;
 	size_t arena_size;
+	struct mutex pool_lock;
 	u32 pool_cursor;
 	struct list_head allocs;
 	u64 shared_alloc_count;
@@ -363,51 +375,115 @@ static int h6isp_ring_pop(struct h6isp_channel *ch, u32 *arg0, u32 *arg1, u32 *a
 
 static u32 h6isp_pool_alloc(struct h6isp_dev *isp, u32 size)
 {
-	struct h6isp_alloc_block *blk;
+	struct h6isp_alloc_block *blk, *best = NULL;
 	u32 aligned = ALIGN(max_t(u32, size, SZ_4K), SZ_4K);
-	u32 off;
+	u32 off = 0;
+
+	mutex_lock(&isp->pool_lock);
+
+	/* First-fit reuse of previously freed blocks */
+	list_for_each_entry(blk, &isp->allocs, node) {
+		if (!blk->used && blk->size >= aligned) {
+			best = blk;
+			break;
+		}
+	}
+
+	if (best) {
+		if (best->size > aligned) {
+			struct h6isp_alloc_block *rem = kzalloc(sizeof(*rem), GFP_KERNEL);
+
+			if (rem) {
+				rem->off = best->off + aligned;
+				rem->size = best->size - aligned;
+				rem->used = false;
+				best->size = aligned;
+				list_add(&rem->node, &best->node);
+			}
+		}
+		best->used = true;
+		memset(isp->arena_cpu + best->off, 0, best->size);
+		off = best->off;
+		goto out;
+	}
 
 	if (isp->pool_cursor + aligned > isp->arena_size) {
 		dev_err(isp->dev, "arena OOM: requested %u bytes (cursor 0x%x / 0x%zx)\n",
 			aligned, isp->pool_cursor, isp->arena_size);
-		return 0;
+		goto out;
 	}
 
 	blk = kzalloc(sizeof(*blk), GFP_KERNEL);
 	if (!blk)
-		return 0;
+		goto out;
 
 	off = isp->pool_cursor;
 	isp->pool_cursor += aligned;
 	blk->off = off;
 	blk->size = aligned;
+	blk->used = true;
 	list_add_tail(&blk->node, &isp->allocs);
 	memset(isp->arena_cpu + off, 0, aligned);
+out:
+	mutex_unlock(&isp->pool_lock);
 	return off;
 }
 
 static void h6isp_pool_free(struct h6isp_dev *isp, u32 off)
 {
-	struct h6isp_alloc_block *blk, *tmp;
+	struct h6isp_alloc_block *blk;
 
-	list_for_each_entry_safe(blk, tmp, &isp->allocs, node) {
-		if (blk->off == off) {
-			list_del(&blk->node);
-			kfree(blk);
-			return;
+	mutex_lock(&isp->pool_lock);
+	list_for_each_entry(blk, &isp->allocs, node) {
+		if (blk->off == off && blk->used) {
+			blk->used = false;
+			/* Coalesce with next free block */
+			if (!list_is_last(&blk->node, &isp->allocs)) {
+				struct h6isp_alloc_block *next =
+					list_next_entry(blk, node);
+
+				if (!next->used && blk->off + blk->size == next->off) {
+					blk->size += next->size;
+					list_del(&next->node);
+					kfree(next);
+				}
+			}
+			/* Coalesce with previous free block */
+			if (!list_is_first(&blk->node, &isp->allocs)) {
+				struct h6isp_alloc_block *prev =
+					list_prev_entry(blk, node);
+
+				if (!prev->used && prev->off + prev->size == blk->off) {
+					prev->size += blk->size;
+					list_del(&blk->node);
+					kfree(blk);
+					blk = prev;
+				}
+			}
+			/* Reclaim tail back to bump cursor */
+			if (list_is_last(&blk->node, &isp->allocs) &&
+			    blk->off + blk->size == isp->pool_cursor) {
+				isp->pool_cursor = blk->off;
+				list_del(&blk->node);
+				kfree(blk);
+			}
+			break;
 		}
 	}
+	mutex_unlock(&isp->pool_lock);
 }
 
 static void h6isp_pool_reset(struct h6isp_dev *isp)
 {
 	struct h6isp_alloc_block *blk, *tmp;
 
+	mutex_lock(&isp->pool_lock);
 	list_for_each_entry_safe(blk, tmp, &isp->allocs, node) {
 		list_del(&blk->node);
 		kfree(blk);
 	}
 	isp->pool_cursor = H6ISP_POOL_START_OFF;
+	mutex_unlock(&isp->pool_lock);
 }
 
 static int h6isp_submit_slot(struct h6isp_cam *cam, unsigned int slot)
@@ -418,7 +494,7 @@ static int h6isp_submit_slot(struct h6isp_cam *cam, unsigned int slot)
 	struct h6isp_buf_pkt *pkt = isp->arena_cpu + pkt_off;
 	u32 y_size = cam->pix.bytesperline * cam->pix.height;
 
-	if (!isp->ch_buf_h2t || !cam->slot_off[slot])
+	if (!isp->ch_buf_h2t || !cam->slot_off[slot] || !cam->preview_pool_id)
 		return -EINVAL;
 
 	memset(pkt, 0, sizeof(*pkt));
@@ -427,8 +503,30 @@ static int h6isp_submit_slot(struct h6isp_cam *cam, unsigned int slot)
 	pkt->desc[0].plane_addr[0] = cpu_to_le32(cam->slot_off[slot]);
 	pkt->desc[0].plane_addr[1] = cpu_to_le32(cam->slot_off[slot] + y_size);
 	pkt->desc[0].num_planes = cpu_to_le32(2);
-	pkt->desc[0].pool_id = cpu_to_le32(cam->id);
+	pkt->desc[0].pool_id = cpu_to_le32(cam->preview_pool_id);
 	pkt->desc[0].tag = cpu_to_le64(((u64)cam->id << 32) | (slot + 1));
+	dma_wmb();
+
+	return h6isp_ring_push(isp, isp->ch_buf_h2t, pkt_off, H6ISP_BUF_PKT_SIZE, 0x30000000);
+}
+
+static int h6isp_submit_meta(struct h6isp_cam *cam, unsigned int slot)
+{
+	struct h6isp_dev *isp = cam->isp;
+	u32 pkt_off = H6ISP_BUF_PKT_OFF +
+		      ((cam->id * 8 + (cam->pkt_idx++ & 7)) * H6ISP_BUF_PKT_STRIDE);
+	struct h6isp_buf_pkt *pkt = isp->arena_cpu + pkt_off;
+
+	if (!isp->ch_buf_h2t || !cam->meta_off[slot] || !cam->meta_pool_id)
+		return -EINVAL;
+
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->msg_type = cpu_to_le32(1);
+	pkt->count = cpu_to_le32(1);
+	pkt->desc[0].plane_addr[0] = cpu_to_le32(cam->meta_off[slot]);
+	pkt->desc[0].num_planes = cpu_to_le32(1);
+	pkt->desc[0].pool_id = cpu_to_le32(cam->meta_pool_id);
+	pkt->desc[0].tag = cpu_to_le64(((u64)cam->id << 32) | 0x80000000U | (slot + 1));
 	dma_wmb();
 
 	return h6isp_ring_push(isp, isp->ch_buf_h2t, pkt_off, H6ISP_BUF_PKT_SIZE, 0x30000000);
@@ -445,10 +543,15 @@ static void h6isp_handle_buf_t2h(struct h6isp_dev *isp)
 			u32 i;
 
 			dma_rmb();
+			dev_dbg(isp->dev,
+				"BUF_T2H: off=0x%x msg=%u count=%u arg1=0x%x arg2=0x%x\n",
+				arg0, le32_to_cpu(pkt->msg_type), count, arg1, arg2);
 			for (i = 0; i < count; i++) {
 				u64 tag = le64_to_cpu(pkt->desc[i].tag);
 				u32 cam_id = (u32)(tag >> 32);
-				u32 slot = (u32)(tag & 0xffffffffU);
+				u32 raw_slot = (u32)(tag & 0xffffffffU);
+				bool is_meta = !!(raw_slot & 0x80000000U);
+				u32 slot = raw_slot & ~0x80000000U;
 				struct h6isp_cam *cam;
 				struct h6isp_vbuf *vbuf = NULL;
 				unsigned long flags;
@@ -458,6 +561,12 @@ static void h6isp_handle_buf_t2h(struct h6isp_dev *isp)
 					continue;
 				slot--;
 				cam = &isp->cams[cam_id];
+
+				if (is_meta) {
+					if (cam->streaming)
+						h6isp_submit_meta(cam, slot);
+					continue;
+				}
 
 				spin_lock_irqsave(&cam->qlock, flags);
 				if (cam->streaming && !list_empty(&cam->buf_queue)) {
@@ -1149,24 +1258,43 @@ static int h6isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		}
 	}
 
+	/* Select sensor camera config 0 (CISP_CMD_CH_CAMERA_CONFIG_SELECT) */
+	memset(cmd, 0, sizeof(cmd));
+	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_CAMERA_CONFIG_SELECT);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+	*(__le32 *)(cmd + 0x0c) = cpu_to_le32(0);
+	ret = h6isp_send_cmd(isp, cmd, 0x10, 0x10, 2000);
+	dev_info(isp->dev, "cam%u CAMERA_CONFIG_SELECT(0): ret=%d status=0x%x\n",
+		 cam->id, ret, le16_to_cpup((__le16 *)(cmd + 6)));
+
 	/* Configure channel output dimensions (CISP_CMD_CH_OUTPUT_CONFIG_SET) */
 	memset(cmd, 0, sizeof(cmd));
 	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_OUTPUT_CONFIG_SET);
 	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
 	*(__le32 *)(cmd + 0x0c) = cpu_to_le32(cam->pix.width);
 	*(__le32 *)(cmd + 0x10) = cpu_to_le32(cam->pix.height);
-	*(__le32 *)(cmd + 0x14) = cpu_to_le32(cam->pix.bytesperline);
-	*(__le32 *)(cmd + 0x18) = cpu_to_le32(cam->pix.bytesperline);
+	*(__le32 *)(cmd + 0x14) = cpu_to_le32(0); /* colorspace */
+	*(__le32 *)(cmd + 0x18) = cpu_to_le32(0); /* format: 0 = 2-plane NV12 */
+	*(__le32 *)(cmd + 0x1c) = cpu_to_le32(cam->pix.bytesperline);
+	*(__le32 *)(cmd + 0x20) = cpu_to_le32(cam->pix.bytesperline);
+	*(__le32 *)(cmd + 0x24) = cpu_to_le32(0);
+	*(__le32 *)(cmd + 0x28) = cpu_to_le32(0);
 	ret = h6isp_send_cmd(isp, cmd, 0x2c, 0x2c, 2000);
 	dev_info(isp->dev, "cam%u OUTPUT_CONFIG_SET(%ux%u): ret=%d status=0x%x\n",
 		 cam->id, cam->pix.width, cam->pix.height, ret,
 		 le16_to_cpup((__le16 *)(cmd + 6)));
 
+	/* Enable preview stream (CISP_CMD_CH_PREVIEW_STREAM_SET) */
+	memset(cmd, 0, sizeof(cmd));
+	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_PREVIEW_STREAM_SET);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+	*(__le32 *)(cmd + 0x0c) = cpu_to_le32(1);
+	ret = h6isp_send_cmd(isp, cmd, 0x10, 0x10, 2000);
+	dev_info(isp->dev, "cam%u PREVIEW_STREAM_SET(1): ret=%d status=0x%x\n",
+		 cam->id, ret, le16_to_cpup((__le16 *)(cmd + 6)));
+
 	cam->seq = 0;
 	cam->streaming = true;
-
-	for (i = 0; i < H6ISP_FRAME_SLOTS; i++)
-		h6isp_submit_slot(cam, i);
 
 	/* Start camera channel (CISP_CMD_CH_START) */
 	memset(cmd, 0, sizeof(cmd));
@@ -1179,6 +1307,65 @@ static int h6isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		cam->streaming = false;
 		goto err_unlock;
 	}
+
+	/* Query buffer pool IDs (CISP_CMD_CH_BUFFER_POOL_CONFIG_GET) */
+	{
+		u8 pcmd[256];
+		u32 n, j;
+
+		memset(pcmd, 0, sizeof(pcmd));
+		*(__le16 *)(pcmd + 0x04) = cpu_to_le16(CISP_CMD_CH_BUFFER_POOL_GET);
+		*(__le32 *)(pcmd + 0x08) = cpu_to_le32(cam->id);
+		*(__le32 *)(pcmd + 0x0c) = cpu_to_le32(12);
+		ret = h6isp_send_cmd(isp, pcmd, sizeof(pcmd), sizeof(pcmd), 2000);
+		n = min_t(u32, le32_to_cpup((__le32 *)(pcmd + 0x0c)), 12);
+		cam->preview_pool_id = 0;
+		cam->meta_pool_id = 0;
+		cam->meta_size = 0x4000;
+		for (j = 0; j < n; j++) {
+			u32 off = 0x10 + j * 16;
+			u32 w0 = le32_to_cpup((__le32 *)(pcmd + off));
+			u32 w2 = le32_to_cpup((__le32 *)(pcmd + off + 8));
+			u16 ptype = w0 & 0xffff;
+			u16 pid = w0 >> 16;
+
+			if (ptype == 0) {
+				cam->meta_pool_id = pid;
+				if (w2)
+					cam->meta_size = ALIGN(w2, SZ_4K);
+			} else if (ptype == 1) {
+				cam->preview_pool_id = pid;
+			}
+		}
+		dev_info(isp->dev, "cam%u pools: preview_id=%u meta_id=%u meta_size=0x%x\n",
+			 cam->id, cam->preview_pool_id, cam->meta_pool_id, cam->meta_size);
+	}
+
+	for (i = 0; i < H6ISP_FRAME_SLOTS; i++) {
+		if (cam->meta_pool_id && !cam->meta_off[i]) {
+			cam->meta_off[i] = h6isp_pool_alloc(isp, cam->meta_size);
+			if (!cam->meta_off[i]) {
+				ret = -ENOMEM;
+				goto err_unlock;
+			}
+		}
+	}
+
+	for (i = 0; i < H6ISP_FRAME_SLOTS; i++) {
+		h6isp_submit_meta(cam, i);
+		h6isp_submit_slot(cam, i);
+	}
+
+	/* Start Auto-Exposure and Auto-White-Balance */
+	memset(cmd, 0, sizeof(cmd));
+	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_AE_START);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+	h6isp_send_cmd(isp, cmd, 0x0c, 0x0c, 1000);
+
+	memset(cmd, 0, sizeof(cmd));
+	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_AWB_START);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+	h6isp_send_cmd(isp, cmd, 0x0c, 0x0c, 1000);
 
 	mutex_unlock(&isp->lock);
 	return 0;
@@ -1471,6 +1658,7 @@ static int h6isp_probe(struct platform_device *pdev)
 	isp->dev = dev;
 	mutex_init(&isp->lock);
 	mutex_init(&isp->cmd_lock);
+	mutex_init(&isp->pool_lock);
 	init_completion(&isp->cmd_done);
 	INIT_LIST_HEAD(&isp->allocs);
 	platform_set_drvdata(pdev, isp);
