@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple S5L8960X/T7000 H6ISP camera subsystem driver (Phase 1: firmware boot,
- * IPC ring transport, shared memory allocator, and sensor detection).
+ * Apple S5L8960X/T7000 H6ISP camera subsystem driver
+ *
+ * Phase 1: PMGR power domains, DART 32-bit DMA arena, firmware boot
+ *          (Athena/H6ISP), 3-stage ISPCPU handshake, 7-channel IPC ring
+ *          transport, TERMINAL logging, SHAREDMALLOC, sensor detection.
+ * Phase 2: V4L2 capture devices (/dev/video0 rear, /dev/video1 front),
+ *          BUF_H2T/BUF_T2H frame buffer streaming, and live CISP command hook.
  */
 
 #include <linux/atomic.h>
@@ -23,6 +28,10 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-ioctl.h>
+#include <media/videobuf2-v4l2.h>
+#include <media/videobuf2-vmalloc.h>
 
 #define H6ISP_DRV_NAME			"apple-h6isp"
 #define H6ISP_FW_NAME			"apple/h6isp-t7000.bin"
@@ -62,15 +71,19 @@
 #define H6ISP_BOOT_ACK			0xf7fbdff9U
 #define H6ISP_APERTURE_SIZE		0x10000000U
 
-/* Arena layout (single DART-mapped 24 MiB region so all offsets >= fw_iova) */
-#define H6ISP_ARENA_SIZE		(24 * SZ_1M)
+/* Arena layout (single DART-mapped 48 MiB region so all offsets >= fw_iova) */
+#define H6ISP_ARENA_SIZE		(48 * SZ_1M)
 #define H6ISP_FW_MAX_SIZE		(4 * SZ_1M)
 #define H6ISP_BOOT_ARGS_OFF		0x00400000U
 #define H6ISP_CMD_BUF_OFF		0x00410000U
 #define H6ISP_CMD_BUF_SIZE		0x00010000U
 #define H6ISP_IPC_QUEUE_OFF		0x00420000U
 #define H6ISP_IPC_QUEUE_MAX		0x000e0000U
-#define H6ISP_POOL_START_OFF		0x00500000U
+#define H6ISP_BUF_PKT_OFF		0x00500000U
+#define H6ISP_BUF_PKT_SIZE		0x00000180U
+#define H6ISP_BUF_PKT_STRIDE		0x00000200U
+#define H6ISP_BUF_PKT_COUNT		16
+#define H6ISP_POOL_START_OFF		0x00510000U
 
 /* IPC protocol constants */
 #define H6ISP_MAX_CHANNELS		32
@@ -85,7 +98,22 @@
 #define CISP_CMD_STOP			0x0001
 #define CISP_CMD_PRINT_ENABLE		0x0004
 #define CISP_CMD_POWER_DOWN		0x0010
+#define CISP_CMD_CH_START		0x0100
+#define CISP_CMD_CH_STOP		0x0101
+#define CISP_CMD_CH_OUTPUT_CONFIG_SET	0x0104
+#define CISP_CMD_CH_BUFFER_POOL_SET	0x0108
 #define CISP_CMD_CH_INFO_GET		0x010d
+#define CISP_CMD_CH_SET_FILE_LOAD	0x0111
+
+/* V4L2 camera channels */
+#define H6ISP_NUM_CAMS			2
+#define H6ISP_FRAME_SLOTS		4
+#define H6ISP_DEF_WIDTH			1280
+#define H6ISP_DEF_HEIGHT		720
+#define H6ISP_MIN_WIDTH			320
+#define H6ISP_MIN_HEIGHT		240
+#define H6ISP_MAX_WIDTH			3264
+#define H6ISP_MAX_HEIGHT		2448
 
 struct h6isp_boot_args {
 	__le32 fw_iova;			/* +0x00 */
@@ -103,7 +131,7 @@ struct h6isp_boot_args {
 
 struct h6isp_chan_desc {
 	char name[64];			/* +0x00 */
-	__le32 type;			/* +0x40 (0=H2T, 1=T2H) */
+	__le32 type;			/* +0x40 (0=H2T, 1=T2H, 2=TERMINAL) */
 	__le32 src;			/* +0x44 (IRQ/doorbell bit 0..3) */
 	__le32 size;			/* +0x48 (ring entry count) */
 	__le32 ring_off;		/* +0x4c (offset relative to fw_iova) */
@@ -115,6 +143,22 @@ struct h6isp_ring_entry {
 	__le32 arg1;
 	__le32 arg2;
 	u8 reserved[H6ISP_RING_ENTRY_SIZE - 12];
+} __packed;
+
+/* 40-byte buffer descriptor inside 0x180-byte BUF_H2T / BUF_T2H packet */
+struct h6isp_buf_desc {
+	__le32 plane_addr[3];		/* +0x00..0x08 (offset relative to fw_iova) */
+	__le32 plane_flags[3];		/* +0x0c..0x14 */
+	__le32 num_planes;		/* +0x18 */
+	__le32 pool_id;			/* +0x1c */
+	__le64 tag;			/* +0x20 */
+} __packed;
+
+struct h6isp_buf_pkt {
+	__le32 msg_type;		/* +0x00 (1 = frame buffer) */
+	__le32 count;			/* +0x04 (1..8) */
+	struct h6isp_buf_desc desc[8];	/* +0x08..0x147 (8 * 40 = 320 bytes) */
+	u8 reserved[H6ISP_BUF_PKT_SIZE - 8 - 8 * sizeof(struct h6isp_buf_desc)];
 } __packed;
 
 struct h6isp_channel {
@@ -134,6 +178,32 @@ struct h6isp_alloc_block {
 	struct list_head node;
 	u32 off;
 	u32 size;
+};
+
+struct h6isp_vbuf {
+	struct vb2_v4l2_buffer vb;
+	struct list_head list;
+};
+
+struct h6isp_dev;
+
+struct h6isp_cam {
+	struct h6isp_dev *isp;
+	unsigned int id;		/* 0 = rear, 1 = front */
+	struct video_device vdev;
+	struct vb2_queue vbq;
+	struct mutex vlock;
+	struct v4l2_pix_format pix;
+
+	spinlock_t qlock;
+	struct list_head buf_queue;
+	bool streaming;
+	u32 seq;
+
+	/* Arena-backed frame slots for BUF_H2T/BUF_T2H */
+	u32 slot_off[H6ISP_FRAME_SLOTS];
+	u32 slot_size;
+	u32 pkt_idx;
 };
 
 struct h6isp_dev {
@@ -197,9 +267,15 @@ struct h6isp_dev {
 	atomic64_t irq_count;
 
 	/* Sensor detection cache */
-	bool sensor_probed[2];
-	u32 sensor_detected[2];
+	bool sensor_probed[H6ISP_NUM_CAMS];
+	u32 sensor_detected[H6ISP_NUM_CAMS];
+
+	/* V4L2 */
+	struct v4l2_device v4l2_dev;
+	struct h6isp_cam cams[H6ISP_NUM_CAMS];
 };
+
+static int h6isp_boot(struct h6isp_dev *isp);
 
 static inline void h6isp_ring_doorbell(struct h6isp_dev *isp, u32 src)
 {
@@ -334,6 +410,85 @@ static void h6isp_pool_reset(struct h6isp_dev *isp)
 	isp->pool_cursor = H6ISP_POOL_START_OFF;
 }
 
+static int h6isp_submit_slot(struct h6isp_cam *cam, unsigned int slot)
+{
+	struct h6isp_dev *isp = cam->isp;
+	u32 pkt_off = H6ISP_BUF_PKT_OFF +
+		      ((cam->id * 8 + (cam->pkt_idx++ & 7)) * H6ISP_BUF_PKT_STRIDE);
+	struct h6isp_buf_pkt *pkt = isp->arena_cpu + pkt_off;
+	u32 y_size = cam->pix.bytesperline * cam->pix.height;
+
+	if (!isp->ch_buf_h2t || !cam->slot_off[slot])
+		return -EINVAL;
+
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->msg_type = cpu_to_le32(1);
+	pkt->count = cpu_to_le32(1);
+	pkt->desc[0].plane_addr[0] = cpu_to_le32(cam->slot_off[slot]);
+	pkt->desc[0].plane_addr[1] = cpu_to_le32(cam->slot_off[slot] + y_size);
+	pkt->desc[0].num_planes = cpu_to_le32(2);
+	pkt->desc[0].pool_id = cpu_to_le32(cam->id);
+	pkt->desc[0].tag = cpu_to_le64(((u64)cam->id << 32) | (slot + 1));
+	dma_wmb();
+
+	return h6isp_ring_push(isp, isp->ch_buf_h2t, pkt_off, H6ISP_BUF_PKT_SIZE, 0x30000000);
+}
+
+static void h6isp_handle_buf_t2h(struct h6isp_dev *isp)
+{
+	u32 arg0, arg1, arg2;
+
+	while (h6isp_ring_pop(isp->ch_buf_t2h, &arg0, &arg1, &arg2) == 0) {
+		if (arg0 + sizeof(struct h6isp_buf_pkt) <= isp->arena_size) {
+			const struct h6isp_buf_pkt *pkt = isp->arena_cpu + arg0;
+			u32 count = min_t(u32, le32_to_cpu(pkt->count), 8);
+			u32 i;
+
+			dma_rmb();
+			for (i = 0; i < count; i++) {
+				u64 tag = le64_to_cpu(pkt->desc[i].tag);
+				u32 cam_id = (u32)(tag >> 32);
+				u32 slot = (u32)(tag & 0xffffffffU);
+				struct h6isp_cam *cam;
+				struct h6isp_vbuf *vbuf = NULL;
+				unsigned long flags;
+
+				if (cam_id >= H6ISP_NUM_CAMS || slot == 0 ||
+				    slot > H6ISP_FRAME_SLOTS)
+					continue;
+				slot--;
+				cam = &isp->cams[cam_id];
+
+				spin_lock_irqsave(&cam->qlock, flags);
+				if (cam->streaming && !list_empty(&cam->buf_queue)) {
+					vbuf = list_first_entry(&cam->buf_queue,
+								struct h6isp_vbuf, list);
+					list_del(&vbuf->list);
+				}
+				spin_unlock_irqrestore(&cam->qlock, flags);
+
+				if (vbuf && cam->slot_off[slot]) {
+					void *dst = vb2_plane_vaddr(&vbuf->vb.vb2_buf, 0);
+
+					if (dst)
+						memcpy(dst, isp->arena_cpu + cam->slot_off[slot],
+						       cam->pix.sizeimage);
+					vb2_set_plane_payload(&vbuf->vb.vb2_buf, 0,
+							      cam->pix.sizeimage);
+					vbuf->vb.vb2_buf.timestamp = ktime_get_ns();
+					vbuf->vb.sequence = cam->seq++;
+					vbuf->vb.field = V4L2_FIELD_NONE;
+					vb2_buffer_done(&vbuf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+				}
+
+				if (cam->streaming)
+					h6isp_submit_slot(cam, slot);
+			}
+		}
+		h6isp_ring_push(isp, isp->ch_buf_t2h, arg0, 0, 0);
+	}
+}
+
 static void h6isp_handle_terminal(struct h6isp_dev *isp)
 {
 	u32 arg0, arg1, arg2;
@@ -422,6 +577,8 @@ static irqreturn_t h6isp_irq_thread(int irq, void *data)
 		h6isp_handle_terminal(isp);
 	if (isp->ch_sharedmalloc)
 		h6isp_handle_sharedmalloc(isp);
+	if (isp->ch_buf_t2h)
+		h6isp_handle_buf_t2h(isp);
 	if (isp->ch_io_t2h)
 		h6isp_handle_io_t2h(isp);
 	if (isp->ch_io)
@@ -446,7 +603,6 @@ static int h6isp_send_cmd(struct h6isp_dev *isp, void *buf, u32 cmd_size,
 	mutex_lock(&isp->cmd_lock);
 	cmd_cpu = isp->arena_cpu + H6ISP_CMD_BUF_OFF;
 	memcpy(cmd_cpu, buf, cmd_size);
-	/* Status field at +0x06 is zeroed before dispatch */
 	memset(cmd_cpu + 6, 0, 2);
 	opcode = le16_to_cpup((__le16 *)(cmd_cpu + 4));
 	dma_wmb();
@@ -632,7 +788,7 @@ static void h6isp_query_sensors(struct h6isp_dev *isp)
 	u8 buf[0xc4];
 	int ch, ret;
 
-	for (ch = 0; ch < 2; ch++) {
+	for (ch = 0; ch < H6ISP_NUM_CAMS; ch++) {
 		memset(buf, 0, sizeof(buf));
 		*(__le16 *)(buf + 0x04) = cpu_to_le16(CISP_CMD_CH_INFO_GET);
 		*(__le32 *)(buf + 0x08) = cpu_to_le32(ch);
@@ -707,17 +863,17 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	}
 	memset(isp->arena_cpu, 0, H6ISP_POOL_START_OFF);
 	memcpy(isp->arena_cpu, fw->data, fw->size);
-	dev_info(isp->dev, "loaded %s (%zu bytes) at IOVA 0x%pad\n",
+	dev_info(isp->dev, "loaded %s (%zu bytes) at IOVA %pad\n",
 		 H6ISP_FW_NAME, fw->size, &isp->arena_iova);
 	release_firmware(fw);
 
 	h6isp_pool_reset(isp);
 	isp->shared_alloc_count = 0;
 	isp->shared_free_count = 0;
-	isp->sensor_probed[0] = false;
-	isp->sensor_probed[1] = false;
-	isp->sensor_detected[0] = 0;
-	isp->sensor_detected[1] = 0;
+	for (i = 0; i < H6ISP_NUM_CAMS; i++) {
+		isp->sensor_probed[i] = false;
+		isp->sensor_detected[i] = 0;
+	}
 
 	ret = h6isp_power_on_hw(isp);
 	if (ret)
@@ -728,14 +884,11 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	dev_info(isp->dev, "H6ISP hardware version %u (fw_buf_size=0x%x)\n",
 		 isp->isp_version, fw_buf_size);
 
-	/* Ensure ISPCPU is cleanly reset before (re-)initializing */
 	h6isp_soft_reset(isp);
 
-	/* Clear GP0..GP7 */
 	for (i = 0; i < 8; i++)
 		writel(0, isp->mmio + H6ISP_REG_GP0 + i * 4);
 
-	/* Version-specific bus/fabric tuning (DART/SMMU regs owned by apple-dart) */
 	if (isp->isp_version == 3) {
 		writel(0x404, isp->mmio + H6ISP_REG_FABRIC_CFG);
 		writel(0x240010, isp->mmio + H6ISP_REG_BUS_CFG0);
@@ -747,7 +900,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 		writel(0xf0401, isp->mmio + H6ISP_REG_CPU_V5_CFG5);
 	}
 
-	/* Program firmware base IOVA and release ISPCPU from reset */
 	dma_wmb();
 	writel((u32)isp->arena_iova, isp->mmio + H6ISP_REG_FW_IOVA);
 	if (isp->isp_version != 5) {
@@ -767,7 +919,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 		writel(0x30, isp->mmio + H6ISP_REG_CPU_V5_RESET);
 	}
 
-	/* Stage 1 handshake: wait for ISPCPU wake signal */
 	ret = readl_poll_timeout(isp->mmio + H6ISP_REG_GP7, val,
 				 val == H6ISP_WAKE_SIGNAL, 1000, 2000000);
 	if (ret) {
@@ -794,7 +945,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 		goto err_power_off;
 	}
 
-	/* Populate boot_args and signal Stage 2 */
 	args = isp->arena_cpu + H6ISP_BOOT_ARGS_OFF;
 	memset(args, 0, sizeof(*args));
 	args->fw_iova = cpu_to_le32((u32)isp->arena_iova);
@@ -811,7 +961,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	writel(H6ISP_BOOT_ARGS_OFF, isp->mmio + H6ISP_REG_GP0);
 	writel(H6ISP_BOOT_ACK, isp->mmio + H6ISP_REG_GP7);
 
-	/* Stage 2 handshake: wait for channel table */
 	ret = readl_poll_timeout(isp->mmio + H6ISP_REG_GP7, val,
 				 val == H6ISP_WAKE_SIGNAL, 1000, 2000000);
 	if (ret) {
@@ -825,7 +974,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	if (ret)
 		goto err_power_off;
 
-	/* Stage 3 handshake: signal host ready on GP3 and wait for ISPCPU ack (0) */
 	writel(H6ISP_WAKE_SIGNAL, isp->mmio + H6ISP_REG_GP3);
 	ret = readl_poll_timeout(isp->mmio + H6ISP_REG_GP3, val,
 				 val == 0, 1000, 2000000);
@@ -838,11 +986,9 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	}
 	dev_info(isp->dev, "ISPCPU Stage 3 ready, enabling interrupts\n");
 
-	/* Enable ISP interrupts */
 	isp->running = true;
 	writel(0xf, isp->mmio + H6ISP_REG_IRQ_ENABLE);
 
-	/* Enable ISPCPU print output (non-fatal if unsupported) */
 	memset(cmd_buf, 0, sizeof(cmd_buf));
 	*(__le16 *)(cmd_buf + 4) = cpu_to_le16(CISP_CMD_PRINT_ENABLE);
 	*(__le32 *)(cmd_buf + 8) = cpu_to_le32(1);
@@ -850,7 +996,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	dev_info(isp->dev, "CISP_CMD_PRINT_ENABLE: ret=%d status=0x%x\n",
 		 ret, le16_to_cpup((__le16 *)(cmd_buf + 6)));
 
-	/* Start ISP firmware */
 	memset(cmd_buf, 0, sizeof(cmd_buf));
 	*(__le16 *)(cmd_buf + 4) = cpu_to_le16(CISP_CMD_START);
 	ret = h6isp_send_cmd(isp, cmd_buf, 8, 8, 5000);
@@ -861,7 +1006,6 @@ static int h6isp_boot(struct h6isp_dev *isp)
 	dev_info(isp->dev, "CISP_CMD_START completed (status=0x%x)\n",
 		 le16_to_cpup((__le16 *)(cmd_buf + 6)));
 
-	/* Probe camera channels 0 (rear) and 1 (front) */
 	h6isp_query_sensors(isp);
 	return 0;
 
@@ -898,7 +1042,8 @@ static void h6isp_stop(struct h6isp_dev *isp)
 			   val == H6ISP_WAKE_SIGNAL, 1000, 500000);
 
 	writel(0, isp->mmio + H6ISP_REG_IRQ_ENABLE);
-	writel(0, isp->mmio + (isp->isp_version == 5 ? H6ISP_REG_CPU_V5_RESET : H6ISP_REG_CPU_RESET));
+	writel(0, isp->mmio + (isp->isp_version == 5 ?
+			       H6ISP_REG_CPU_V5_RESET : H6ISP_REG_CPU_RESET));
 	isp->running = false;
 
 	h6isp_power_off_hw(isp);
@@ -913,6 +1058,333 @@ static void h6isp_stop(struct h6isp_dev *isp)
 	isp->num_channels = 0;
 	dev_info(isp->dev, "H6ISP stopped\n");
 }
+
+/* ==================== V4L2 Capture Implementation ==================== */
+
+static void h6isp_fill_pix_format(struct v4l2_pix_format *pix, u32 w, u32 h)
+{
+	pix->width = clamp_t(u32, ALIGN(w, 16), H6ISP_MIN_WIDTH, H6ISP_MAX_WIDTH);
+	pix->height = clamp_t(u32, ALIGN(h, 2), H6ISP_MIN_HEIGHT, H6ISP_MAX_HEIGHT);
+	pix->pixelformat = V4L2_PIX_FMT_NV12;
+	pix->field = V4L2_FIELD_NONE;
+	pix->bytesperline = ALIGN(pix->width, 64);
+	pix->sizeimage = pix->bytesperline * pix->height * 3 / 2;
+	pix->colorspace = V4L2_COLORSPACE_SRGB;
+}
+
+static int h6isp_vb2_queue_setup(struct vb2_queue *q, unsigned int *nbuffers,
+				 unsigned int *nplanes, unsigned int sizes[],
+				 struct device *alloc_devs[])
+{
+	struct h6isp_cam *cam = vb2_get_drv_priv(q);
+
+	if (*nbuffers < 2)
+		*nbuffers = 2;
+	if (*nplanes)
+		return sizes[0] < cam->pix.sizeimage ? -EINVAL : 0;
+
+	*nplanes = 1;
+	sizes[0] = cam->pix.sizeimage;
+	return 0;
+}
+
+static int h6isp_vb2_buf_prepare(struct vb2_buffer *vb)
+{
+	struct h6isp_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb2_plane_size(vb, 0) < cam->pix.sizeimage)
+		return -EINVAL;
+	vb2_set_plane_payload(vb, 0, cam->pix.sizeimage);
+	return 0;
+}
+
+static void h6isp_vb2_buf_queue(struct vb2_buffer *vb)
+{
+	struct h6isp_cam *cam = vb2_get_drv_priv(vb->vb2_queue);
+	struct h6isp_vbuf *vbuf = container_of(to_vb2_v4l2_buffer(vb),
+					       struct h6isp_vbuf, vb);
+	unsigned long flags;
+
+	spin_lock_irqsave(&cam->qlock, flags);
+	list_add_tail(&vbuf->list, &cam->buf_queue);
+	spin_unlock_irqrestore(&cam->qlock, flags);
+}
+
+static void h6isp_return_all_buffers(struct h6isp_cam *cam, enum vb2_buffer_state state)
+{
+	struct h6isp_vbuf *vbuf, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cam->qlock, flags);
+	list_for_each_entry_safe(vbuf, tmp, &cam->buf_queue, list) {
+		list_del(&vbuf->list);
+		vb2_buffer_done(&vbuf->vb.vb2_buf, state);
+	}
+	spin_unlock_irqrestore(&cam->qlock, flags);
+}
+
+static int h6isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct h6isp_cam *cam = vb2_get_drv_priv(q);
+	struct h6isp_dev *isp = cam->isp;
+	u8 cmd[64];
+	int i, ret;
+
+	mutex_lock(&isp->lock);
+	ret = h6isp_boot(isp);
+	if (ret) {
+		mutex_unlock(&isp->lock);
+		h6isp_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
+		return ret;
+	}
+
+	cam->slot_size = ALIGN(cam->pix.sizeimage, SZ_4K);
+	for (i = 0; i < H6ISP_FRAME_SLOTS; i++) {
+		if (!cam->slot_off[i]) {
+			cam->slot_off[i] = h6isp_pool_alloc(isp, cam->slot_size);
+			if (!cam->slot_off[i]) {
+				ret = -ENOMEM;
+				goto err_unlock;
+			}
+		}
+	}
+
+	/* Configure channel output dimensions (CISP_CMD_CH_OUTPUT_CONFIG_SET) */
+	memset(cmd, 0, sizeof(cmd));
+	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_OUTPUT_CONFIG_SET);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+	*(__le32 *)(cmd + 0x0c) = cpu_to_le32(cam->pix.width);
+	*(__le32 *)(cmd + 0x10) = cpu_to_le32(cam->pix.height);
+	*(__le32 *)(cmd + 0x14) = cpu_to_le32(cam->pix.bytesperline);
+	*(__le32 *)(cmd + 0x18) = cpu_to_le32(cam->pix.bytesperline);
+	ret = h6isp_send_cmd(isp, cmd, 0x2c, 0x2c, 2000);
+	dev_info(isp->dev, "cam%u OUTPUT_CONFIG_SET(%ux%u): ret=%d status=0x%x\n",
+		 cam->id, cam->pix.width, cam->pix.height, ret,
+		 le16_to_cpup((__le16 *)(cmd + 6)));
+
+	cam->seq = 0;
+	cam->streaming = true;
+
+	for (i = 0; i < H6ISP_FRAME_SLOTS; i++)
+		h6isp_submit_slot(cam, i);
+
+	/* Start camera channel (CISP_CMD_CH_START) */
+	memset(cmd, 0, sizeof(cmd));
+	*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_START);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+	ret = h6isp_send_cmd(isp, cmd, 0x0c, 0x0c, 3000);
+	dev_info(isp->dev, "cam%u CH_START: ret=%d status=0x%x\n",
+		 cam->id, ret, le16_to_cpup((__le16 *)(cmd + 6)));
+	if (ret) {
+		cam->streaming = false;
+		goto err_unlock;
+	}
+
+	mutex_unlock(&isp->lock);
+	return 0;
+
+err_unlock:
+	mutex_unlock(&isp->lock);
+	h6isp_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
+	return ret;
+}
+
+static void h6isp_vb2_stop_streaming(struct vb2_queue *q)
+{
+	struct h6isp_cam *cam = vb2_get_drv_priv(q);
+	struct h6isp_dev *isp = cam->isp;
+	u8 cmd[16];
+
+	cam->streaming = false;
+
+	mutex_lock(&isp->lock);
+	if (isp->running) {
+		memset(cmd, 0, sizeof(cmd));
+		*(__le16 *)(cmd + 0x04) = cpu_to_le16(CISP_CMD_CH_STOP);
+		*(__le32 *)(cmd + 0x08) = cpu_to_le32(cam->id);
+		h6isp_send_cmd(isp, cmd, 0x0c, 0x0c, 2000);
+	}
+	mutex_unlock(&isp->lock);
+
+	h6isp_return_all_buffers(cam, VB2_BUF_STATE_ERROR);
+}
+
+static const struct vb2_ops h6isp_vb2_ops = {
+	.queue_setup = h6isp_vb2_queue_setup,
+	.buf_prepare = h6isp_vb2_buf_prepare,
+	.buf_queue = h6isp_vb2_buf_queue,
+	.start_streaming = h6isp_vb2_start_streaming,
+	.stop_streaming = h6isp_vb2_stop_streaming,
+};
+
+static int h6isp_vidioc_querycap(struct file *file, void *fh,
+				 struct v4l2_capability *cap)
+{
+	struct h6isp_cam *cam = video_drvdata(file);
+
+	strscpy(cap->driver, H6ISP_DRV_NAME, sizeof(cap->driver));
+	snprintf(cap->card, sizeof(cap->card), "Apple H6ISP %s",
+		 cam->id == 0 ? "Rear Camera" : "Front Camera");
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s.%u",
+		 dev_name(cam->isp->dev), cam->id);
+	return 0;
+}
+
+static int h6isp_vidioc_enum_fmt(struct file *file, void *fh,
+				 struct v4l2_fmtdesc *f)
+{
+	if (f->index > 0)
+		return -EINVAL;
+	f->pixelformat = V4L2_PIX_FMT_NV12;
+	return 0;
+}
+
+static int h6isp_vidioc_g_fmt(struct file *file, void *fh,
+			      struct v4l2_format *f)
+{
+	struct h6isp_cam *cam = video_drvdata(file);
+
+	f->fmt.pix = cam->pix;
+	return 0;
+}
+
+static int h6isp_vidioc_try_fmt(struct file *file, void *fh,
+				struct v4l2_format *f)
+{
+	h6isp_fill_pix_format(&f->fmt.pix, f->fmt.pix.width, f->fmt.pix.height);
+	return 0;
+}
+
+static int h6isp_vidioc_s_fmt(struct file *file, void *fh,
+			      struct v4l2_format *f)
+{
+	struct h6isp_cam *cam = video_drvdata(file);
+
+	if (vb2_is_busy(&cam->vbq))
+		return -EBUSY;
+	h6isp_fill_pix_format(&f->fmt.pix, f->fmt.pix.width, f->fmt.pix.height);
+	cam->pix = f->fmt.pix;
+	return 0;
+}
+
+static int h6isp_vidioc_enum_framesizes(struct file *file, void *fh,
+					struct v4l2_frmsizeenum *fsize)
+{
+	static const struct { u32 w, h; } sizes[] = {
+		{ 640, 480 },
+		{ 1280, 720 },
+		{ 1920, 1080 },
+		{ 3264, 2448 },
+	};
+	struct h6isp_cam *cam = video_drvdata(file);
+	unsigned int max_idx = (cam->id == 0) ? ARRAY_SIZE(sizes) : 2;
+
+	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 || fsize->index >= max_idx)
+		return -EINVAL;
+
+	fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fsize->discrete.width = sizes[fsize->index].w;
+	fsize->discrete.height = sizes[fsize->index].h;
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops h6isp_ioctl_ops = {
+	.vidioc_querycap = h6isp_vidioc_querycap,
+	.vidioc_enum_fmt_vid_cap = h6isp_vidioc_enum_fmt,
+	.vidioc_g_fmt_vid_cap = h6isp_vidioc_g_fmt,
+	.vidioc_try_fmt_vid_cap = h6isp_vidioc_try_fmt,
+	.vidioc_s_fmt_vid_cap = h6isp_vidioc_s_fmt,
+	.vidioc_enum_framesizes = h6isp_vidioc_enum_framesizes,
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+};
+
+static const struct v4l2_file_operations h6isp_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = vb2_fop_release,
+	.read = vb2_fop_read,
+	.poll = vb2_fop_poll,
+	.mmap = vb2_fop_mmap,
+	.unlocked_ioctl = video_ioctl2,
+};
+
+static int h6isp_register_v4l2(struct h6isp_dev *isp)
+{
+	int i, ret;
+
+	ret = v4l2_device_register(isp->dev, &isp->v4l2_dev);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < H6ISP_NUM_CAMS; i++) {
+		struct h6isp_cam *cam = &isp->cams[i];
+		struct vb2_queue *q = &cam->vbq;
+		struct video_device *vdev = &cam->vdev;
+
+		cam->isp = isp;
+		cam->id = i;
+		mutex_init(&cam->vlock);
+		spin_lock_init(&cam->qlock);
+		INIT_LIST_HEAD(&cam->buf_queue);
+		h6isp_fill_pix_format(&cam->pix, H6ISP_DEF_WIDTH, H6ISP_DEF_HEIGHT);
+
+		q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		q->io_modes = VB2_MMAP | VB2_READ;
+		q->drv_priv = cam;
+		q->buf_struct_size = sizeof(struct h6isp_vbuf);
+		q->ops = &h6isp_vb2_ops;
+		q->mem_ops = &vb2_vmalloc_memops;
+		q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+		q->lock = &cam->vlock;
+		q->dev = isp->dev;
+		ret = vb2_queue_init(q);
+		if (ret)
+			goto err_unreg;
+
+		snprintf(vdev->name, sizeof(vdev->name), "apple-h6isp-%s",
+			 i == 0 ? "rear" : "front");
+		vdev->v4l2_dev = &isp->v4l2_dev;
+		vdev->fops = &h6isp_fops;
+		vdev->ioctl_ops = &h6isp_ioctl_ops;
+		vdev->release = video_device_release_empty;
+		vdev->lock = &cam->vlock;
+		vdev->queue = q;
+		vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE |
+				    V4L2_CAP_STREAMING |
+				    V4L2_CAP_READWRITE;
+		video_set_drvdata(vdev, cam);
+
+		ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+		if (ret)
+			goto err_unreg;
+
+		dev_info(isp->dev, "registered /dev/video%d (%s)\n",
+			 vdev->num, vdev->name);
+	}
+	return 0;
+
+err_unreg:
+	while (--i >= 0)
+		video_unregister_device(&isp->cams[i].vdev);
+	v4l2_device_unregister(&isp->v4l2_dev);
+	return ret;
+}
+
+static void h6isp_unregister_v4l2(struct h6isp_dev *isp)
+{
+	int i;
+
+	for (i = 0; i < H6ISP_NUM_CAMS; i++)
+		video_unregister_device(&isp->cams[i].vdev);
+	v4l2_device_unregister(&isp->v4l2_dev);
+}
+
+/* ==================== Sysfs Control / Status ==================== */
 
 static ssize_t control_store(struct device *dev, struct device_attribute *attr,
 			     const char *buf, size_t count)
@@ -1003,10 +1475,6 @@ static int h6isp_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&isp->allocs);
 	platform_set_drvdata(pdev, isp);
 
-	/*
-	 * Use devm_ioremap() without request_mem_region() because isp_dart
-	 * occupies +0x22000..+0x27fff inside the 5 MiB ISP MMIO aperture.
-	 */
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res)
 		return -ENODEV;
@@ -1021,7 +1489,6 @@ static int h6isp_probe(struct platform_device *pdev)
 	if (of_property_read_u32(dev->of_node, "apple,sensor-type", &isp->sensor_type))
 		isp->sensor_type = 0x2a;
 
-	/* Attach PMGR power domains (kept off until booted) */
 	isp->pd_isp = dev_pm_domain_attach_by_name(dev, "isp");
 	if (IS_ERR(isp->pd_isp))
 		return PTR_ERR(isp->pd_isp);
@@ -1039,7 +1506,6 @@ static int h6isp_probe(struct platform_device *pdev)
 	else
 		isp->dl_sens1 = device_link_add(dev, isp->pd_sens1, DL_FLAG_STATELESS);
 
-	/* Optional camera GPIOs */
 	isp->gpio_avdd = devm_gpiod_get_optional(dev, "cam-avdd", GPIOD_OUT_LOW);
 	if (IS_ERR(isp->gpio_avdd)) {
 		ret = PTR_ERR(isp->gpio_avdd);
@@ -1051,7 +1517,6 @@ static int h6isp_probe(struct platform_device *pdev)
 	isp->gpio_s1_clk = devm_gpiod_get_optional(dev, "sensor1-extclk", GPIOD_OUT_LOW);
 	isp->gpio_torch = devm_gpiod_get_optional(dev, "torch", GPIOD_OUT_LOW);
 
-	/* Request ISP IRQs */
 	isp->num_irqs = min(platform_irq_count(pdev), H6ISP_MAX_IRQS);
 	if (isp->num_irqs <= 0) {
 		ret = -ENODEV;
@@ -1070,6 +1535,10 @@ static int h6isp_probe(struct platform_device *pdev)
 			goto err_pds;
 	}
 
+	ret = h6isp_register_v4l2(isp);
+	if (ret)
+		goto err_pds;
+
 	dev_info(dev, "Apple H6ISP probed (%d IRQs, sensor_type=0x%x)\n",
 		 isp->num_irqs, isp->sensor_type);
 	return 0;
@@ -1083,6 +1552,7 @@ static void h6isp_remove(struct platform_device *pdev)
 {
 	struct h6isp_dev *isp = platform_get_drvdata(pdev);
 
+	h6isp_unregister_v4l2(isp);
 	mutex_lock(&isp->lock);
 	h6isp_stop(isp);
 	mutex_unlock(&isp->lock);
