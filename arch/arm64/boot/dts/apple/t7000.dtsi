@@ -452,7 +452,7 @@
 		};
 
 		mca2: mca@20a0a8000 {
-			compatible = "apple,s8000-mca-tdm";
+			compatible = "apple,s5l8960x-mca-tdm";
 			reg = <0x2 0x0a0a8000 0x0 0x4000>,
 			      <0x2 0x0a002008 0x0 0x4>;
 			reg-names = "mca", "mclk";
@@ -652,6 +652,12 @@
 			uart8_pins: uart8-pins {
 				pinmux = <APPLE_PINMUX(58, 1)>,
 					 <APPLE_PINMUX(59, 1)>;
+			};
+
+			isp_pins: isp-pins {
+				/* sensor_extclk (191) and sensor_extclk2 (197) ISP_REF0/1 clocks */
+				pinmux = <APPLE_PINMUX(191, 1)>,
+					 <APPLE_PINMUX(197, 1)>;
 			};
 		};
 
