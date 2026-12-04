@@ -452,7 +452,7 @@
 		};
 
 		mca2: mca@20a0a8000 {
-			compatible = "apple,s5l8960x-mca-tdm";
+			compatible = "apple,t7001-mca";
 			reg = <0x2 0x0a0a8000 0x0 0x4000>,
 			      <0x2 0x0a002008 0x0 0x4>;
 			reg-names = "mca", "mclk";
