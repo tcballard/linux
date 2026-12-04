@@ -470,7 +470,7 @@
 		};
 
 		sio: dma-controller@20ae00000 {
-			compatible = "apple,s5l8960x-sio";
+			compatible = "apple,t7000-sio";
 			reg = <0x2 0x0ae00000 0x0 0x2000>;
 			reg-names = "a7iop";
 			interrupt-parent = <&aic>;
