@@ -109,6 +109,13 @@
 	status = "okay";
 };
 
+/*
+ * Unlike handheld T7000 boards (which enable dwi_bl), Apple TV HD has no
+ * backlight, so keep ps_dwi on for the GPU voltage controller.
+ */
+&ps_dwi {
+	apple,always-on;
+};
 &typhoon_opp06 {
 	status = "okay";
 };
