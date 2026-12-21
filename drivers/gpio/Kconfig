@@ -679,6 +679,15 @@ config GPIO_STP_XWAY
 	  Some of the GPIOs/LEDs can be auto updated by the SoC with DSL and
 	  phy status.
 
+config GPIO_S5L8930
+	bool "Apple A4 GPIO inputs"
+	depends on ARCH_APPLE_S5L
+	help
+	  Read firmware-configured inputs on the S5L8930 without modifying
+	  the pin multiplexing or interrupt configuration. Used for polled
+	  buttons on the fourth-generation iPod touch.
+	  Say Y to use the keys on an A4 board with a matching GPIO node.
+
 config GPIO_SYSCON
 	tristate "GPIO based on SYSCON"
 	depends on MFD_SYSCON && OF
