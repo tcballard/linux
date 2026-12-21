@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Apple iPod touch (4th generation). Panel and key wiring from LuzOS N81AP. */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include "s5l8930.dtsi"
+
+/ {
+	model = "Apple iPod touch 4";
+	compatible = "apple,n81", "samsung,s5l8930";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		bootargs = "console=tty0";
+
+		framebuffer@f700000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0f700000 (640 * 960 * 4)>;
+			width = <640>;
+			height = <960>;
+			stride = <(640 * 4)>;
+			format = "x8r8g8b8";
+		};
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0x10000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		framebuffer@f700000 {
+			reg = <0x0f700000 (640 * 960 * 4)>;
+			no-map;
+		};
+
+		ramoops@ffe0000 {
+			compatible = "ramoops";
+			reg = <0x0ffe0000 0x20000>;
+			record-size = <0x4000>;
+			console-size = <0x4000>;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <30>;
+
+		key-home {
+			linux,code = <KEY_HOME>;
+			gpios = <&gpio 0 GPIO_ACTIVE_LOW>;
+		};
+
+		key-power {
+			linux,code = <KEY_POWER>;
+			gpios = <&gpio 1 GPIO_ACTIVE_LOW>;
+		};
+
+		key-volume-up {
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&gpio 2 GPIO_ACTIVE_LOW>;
+		};
+
+		key-volume-down {
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+&gpio {
+	/* Only the four keys have confirmed firmware input configuration. */
+	gpio-reserved-ranges = <4 172>;
+};

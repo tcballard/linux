@@ -106,6 +106,12 @@ static void dwc2_set_s3c6400_params(struct dwc2_hsotg *hsotg)
 	p->phy_utmi_width = 8;
 }
 
+static void dwc2_set_s5l8930_params(struct dwc2_hsotg *hsotg)
+{
+	hsotg->params.speed = DWC2_SPEED_PARAM_HIGH;
+	hsotg->params.phy_utmi_width = 16;
+}
+
 /*
  * Cascadia: Apple's A5 (iPad 2 / iPad mini 1).  Partial power down is entered
  * when the cable goes (PCGCTL 0x0d: STOPPCLK | PWRCLMP | RSTPDWNMODULE,
@@ -353,6 +359,7 @@ const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "lantiq,arx100-usb", .data = &dwc2_set_ltq_ase_params },
 	{ .compatible = "lantiq,xrx200-usb", .data = &dwc2_set_ltq_xrx200_params },
 	{ .compatible = "lantiq,xrx300-usb", .data = &dwc2_set_ltq_xrx200_params },
+	{ .compatible = "apple,s5l8930-dwc2", .data = dwc2_set_s5l8930_params },
 	{ .compatible = "apple,s5l8950x-dwc2", .data = dwc2_set_s5l8950x_params },
 	{ .compatible = "apple,s5l8940x-dwc2", .data = dwc2_set_s5l8940x_params },
 	{ .compatible = "snps,dwc2" },

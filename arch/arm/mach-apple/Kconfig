@@ -12,21 +12,21 @@ menuconfig ARCH_APPLE_S5L
 	bool "Apple SoCs (32-bit S5L)"
 	depends on ARCH_MULTI_V7
 	select APPLE_AIC1
+	select ARM_VIC
 	select ARM_GLOBAL_TIMER if !SMP
 	select CACHE_L2X0
 	select CLKSRC_MMIO
 	select COMMON_CLK
 	select GENERIC_IRQ_CHIP
 	select HAVE_ARM_TWD if SMP
+	select TIMER_OF
 	select WATCHDOG
 	select WATCHDOG_CORE
 	help
 	  Support for Apple's 32-bit ARM application processors, as used in
 	  iOS devices from the A4 through the A6X.
 
-	  Only S5L8940X / S5L8942X (A5, e.g. iPad2,5 "iPad mini") is described
-	  today: interrupt controller, UART, framebuffer, and dual-core SMP via
-	  PMGR Core(n) + AIC IPI (see docs/p105-smp-bringup.md).  There is no
-	  NAND or GPU driver, and nothing here can write to the device's flash.
+	  The A4 uses PL192 interrupt controllers and an S5L8930 timer.
+	  The A5 and A6 families use Apple AIC and different timekeeping.
 
 	  Say N unless you are building a kernel for one of these devices.
