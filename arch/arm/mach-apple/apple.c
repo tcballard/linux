@@ -171,3 +171,16 @@ DT_MACHINE_START(APPLE_S5L, "Apple S5L (Device Tree)")
 	.l2c_aux_val	= 0,
 	.l2c_aux_mask	= ~0,
 MACHINE_END
+
+/*
+ * The single Cortex-A8 has neither AIC nor the A5 watchdog clock.
+ * Use irqchip_init() and timer_probe() and reserve memory from DT alone.
+ */
+static const char * const s5l8930_compat[] __initconst = {
+	"samsung,s5l8930",
+	NULL
+};
+
+DT_MACHINE_START(S5L8930, "Apple A4")
+	.dt_compat = s5l8930_compat,
+MACHINE_END
